@@ -7,8 +7,16 @@
   "files": ["src", "README.md"],
   "pi": { "extensions": ["./src/index.ts"] },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
+    "@earendil-works/pi-tui": ">=1.7.0",
     "typebox": "*"
-  }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "@types/node": "^24.10.0",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
+  },
+  "scripts": { "check": "tsc --noEmit" }
 }

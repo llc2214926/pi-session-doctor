@@ -4,7 +4,7 @@
 
 ## 安装
 
-适用于本机 macOS、Pi 1.6.1，同一系统用户和 Pi 配置目录。
+要求本机 macOS 上的 **Pi 1.7.0 或更新的正式版**。观察端与目标需使用同一系统用户及同一 Pi 配置目录；使用 `--agent-dir` 时，两端应指向同一目录。
 
 从 [GitHub](https://github.com/llc2214926/pi-session-doctor) 安装：
 

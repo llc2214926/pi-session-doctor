@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type, type Static } from 'typebox';
 import { discover, matches, roots, targetLabel, targetName, type Target } from './history.ts';
 import { privateDir, registrations } from './ipc.ts';
@@ -15,6 +15,11 @@ type ToolParams = Static<typeof toolSchema>;
 const usage = '用法：/s-doctor [watch [会话] | fix [会话] | stop]';
 const same = (a: Target, b: Target) => a.id === b.id && a.instance === b.instance && a.file === b.file;
 export default function (pi: ExtensionAPI) {
+  const version = /^([1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(VERSION);
+  if (!version || version[0] !== VERSION || (version[1] === '1' && Number(version[2]) < 7)) {
+    throw new Error('pi-session-doctor requires Pi >=1.7.0 (stable)');
+  }
+
   let dir: string | undefined, closeProbe: (() => void) | undefined, current: Watch | undefined;
   let selection: AbortController | undefined, openPanel: Watch | undefined;
   function stop() { selection?.abort(); selection = undefined; current?.stop(); current = undefined; }
