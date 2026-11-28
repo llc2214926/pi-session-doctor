@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type, type Static } from 'typebox';
+import { label, stamp, summary as summaryOf } from './evidence.ts';
 import { discover, matches, roots, targetLabel, targetName, type Target } from './history.ts';
 import { privateDir, registrations } from './ipc.ts';
 import { startProbe } from './probe.ts';
@@ -24,6 +25,7 @@ export default function (pi: ExtensionAPI) {
   let selection: AbortController | undefined, openPanel: Watch | undefined;
   function stop() { selection?.abort(); selection = undefined; current?.stop(); current = undefined; }
   pi.on('session_start', async (_, ctx) => {
+    closeProbe?.(); closeProbe = undefined;
     try { dir = privateDir(getAgentDir()); closeProbe = await startProbe(pi, ctx, dir); }
     catch { if (ctx.hasUI) ctx.ui.notify('会话医生的本机探针未启动；仍可浏览磁盘历史。', 'warning'); }
   });
@@ -36,11 +38,20 @@ export default function (pi: ExtensionAPI) {
     try {
       const q = query.trim();
       if (q || forcePicker || !current) {
-        const allowed = roots(getAgentDir(), ctx.sessionManager.getSessionDir());
-        const all = await discover(allowed, dir ? registrations(dir) : [], ctx.sessionManager.getSessionId(), signal);
-        const found = matches(all, q); if (!found.length) return q ? '没找到匹配的其他会话。' : '没有其他可选会话。';
-        const exact = found.length === 1 && q && (found[0].id.toLowerCase().startsWith(q.toLowerCase()) ||
-          [found[0].name, found[0].cwd, basename(found[0].cwd)].some(v => v.toLowerCase() === q.toLowerCase()));
+        const ownId = ctx.sessionManager.getSessionId();
+        const probes = (dir ? registrations(dir) : []).filter(t => t.id !== ownId).sort((a, b) => b.activity - a.activity);
+        let found: Target[], exact = false;
+        if (q) {
+          const allowed = roots(getAgentDir(), ctx.sessionManager.getSessionDir());
+          found = matches(await discover(allowed, probes, ownId, signal), q);
+          if (!found.length) return '没找到匹配的其他会话。';
+          exact = found.length === 1 && (found[0].id.toLowerCase().startsWith(q.toLowerCase()) ||
+            [found[0].name, found[0].cwd, basename(found[0].cwd)].some(v => v.toLowerCase() === q.toLowerCase()));
+        } else {
+          // 无查询词时只列本机正在运行的 Pi 实例，避免把磁盘历史全塞进列表。
+          found = probes;
+          if (!found.length) return '当前没有其他正在运行的 Pi 会话。';
+        }
         let t = found[0];
         if (!exact) {
           const options = found.map((c, i) => `${i + 1}. ${targetLabel(c, found)}`);
@@ -79,7 +90,14 @@ export default function (pi: ExtensionAPI) {
       }
       if (current !== w) return '监控已停止。';
       const diagnosisStatus = w.job ? '正在诊断' : w.note;
-      return `医生 · ${targetName(w.target)} · ${w.phase}${mode === 'fix' ? ` · ${diagnosisStatus}` : ''}`;
+      const summary = `医生 · ${targetName(w.target)} · ${w.phase}${mode === 'fix' ? ` · ${diagnosisStatus}` : ''}`;
+      if (!caller) return summary;
+      const recent = w.timeline().slice(-5).map(g => {
+        const e = g.at(-1)!;
+        const body = e.detail ? `\n  ${label(e.detail, 240)}` : '';
+        return `${stamp(e.at)} [E${e.n} · ${e.source}] ${summaryOf(e)}${g.length > 1 ? ` ×${g.length}` : ''}${body}`;
+      });
+      return recent.length ? `${summary}\n${recent.join('\n')}` : summary;
     } catch (e) { return signal.aborted ? '操作已取消。' : messageOf(e); }
     finally { if (selection === flow) selection = undefined; }
   }
@@ -101,7 +119,7 @@ export default function (pi: ExtensionAPI) {
     parameters: toolSchema,
     async execute(_id, p: ToolParams, signal, _update, ctx) {
       const text = await route(ctx, p.action, p.target, p.problem, false, signal);
-      return { content: [{ type: 'text', text }], details: undefined, terminate: true };
+      return { content: [{ type: 'text', text }], details: undefined };
     },
   });
 }

@@ -10,7 +10,7 @@ export function excerpt(value: unknown, limit = 1800): string {
   if (typeof value !== 'string') return '';
   const s = stripVTControlCharacters(value).replace(/\r\n/g, '\n').replace(controls, '');
   if (envelope.test(s) || secret.test(s)) return '〔敏感内容已隐藏〕';
-  return s.length > limit ? s.slice(0, limit) + '…〔摘录〕' : s;
+  return s.length > limit ? `${s.slice(0, limit)}…〔摘录〕` : s;
 }
 export const label = (s: unknown, n = 100) => excerpt(s, n).replace(/\s+/g, ' ').trim();
 export const identifier = (s: unknown) => typeof s === 'string' && /^[\w./:@|-]{1,256}$/.test(s);
@@ -31,6 +31,18 @@ export type Fact = {
   exit?: number; ms?: number; http?: number; retryMs?: number; line?: number;
 };
 export type Evidence = Fact & { n: number; source: string };
+function formatArgs(args: unknown): string {
+  if (!object(args)) return '';
+  const parts = Object.entries(args).map(([k, v]) => {
+    const raw = typeof v === 'string' ? v : JSON.stringify(v);
+    return `${k}=${label(raw, 80)}`;
+  }).filter(Boolean);
+  return label(parts.join(', '), 200);
+}
+export function toolStart(id: string, at: number | null, name: unknown, args?: unknown): Fact {
+  const detail = formatArgs(args);
+  return { key: `call:${id}`, at, fact: `请求工具 ${toolName(name)}`, ...(detail ? { detail } : {}) };
+}
 export function visible(content: unknown) {
   if (typeof content === 'string') return excerpt(content);
   if (!Array.isArray(content)) return '';
@@ -62,7 +74,7 @@ export function projectEntry(e: Record<string, unknown>): Fact[] {
   if (m.role === 'assistant') {
     const detail = visible(m.content), items: Fact[] = detail ? [{ key: `${key}:text`, at, fact: '助手消息', detail }] : [];
     if (Array.isArray(m.content)) for (const b of m.content) {
-      if (object(b) && b.type === 'toolCall' && typeof b.id === 'string') items.push({ key: `call:${b.id}`, at, fact: `请求工具 ${toolName(b.name)}` });
+      if (object(b) && b.type === 'toolCall' && typeof b.id === 'string') items.push(toolStart(b.id, at, b.name, b.arguments));
     }
     if (m.stopReason === 'error') items.push(errorFact(key, at, '助手请求失败', excerpt(m.errorMessage)));
     if (m.stopReason === 'aborted') items.push({ key, at, fact: '助手请求已取消' });

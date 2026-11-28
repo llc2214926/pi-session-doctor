@@ -4,7 +4,7 @@ import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { actionOf, type Action } from './diagnosis.ts';
-import { classify, errorFact, excerpt, label, object, projectEntry, toolEnd, type Fact } from './evidence.ts';
+import { classify, errorFact, excerpt, label, object, projectEntry, toolEnd, toolStart, type Fact } from './evidence.ts';
 import { announce, privateSocket, receive, send, socketPath, type Packet } from './ipc.ts';
 import { applyFile, prepareFile } from './repair.ts';
 
@@ -115,7 +115,7 @@ export async function startProbe(pi: ExtensionAPI, ctx: ExtensionContext, dir: s
     pi.on('agent_settled', e => { running = false; rate = false; if (e.aborted) outcome = '已取消'; changed(`最终空闲${outcome ? ` · ${outcome}` : ''}`); register(); }),
     pi.on('ui_prompt_start', () => { waiting = true; changed('等待用户确认'); }),
     pi.on('ui_prompt_end', () => { waiting = false; changed('确认等待结束'); }),
-    pi.on('tool_execution_start', e => { if (subs.size) push({ ...event(`开始工具 ${label(e.toolName, 80)}`), key: `call:${e.toolCallId}` }); }),
+    pi.on('tool_execution_start', e => { if (subs.size) push(toolStart(e.toolCallId, Date.now(), e.toolName, e.args)); }),
     pi.on('tool_execution_end', e => { if (subs.size) push(toolEnd(e.toolCallId, Date.now(), e.toolName, e.result, e.isError, e.durationMs)); }),
     pi.on('turn_end', e => {
       if (e.outcome === 'error') outcome = '上一轮失败';
