@@ -1,5 +1,5 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { card, diagnose, type Diagnosis } from './diagnosis.ts';
+import { card, diagnose, type Diagnosis, noCodeAction } from './diagnosis.ts';
 import { excerpt, faultText, groups, label, object, signature, stamp, summary, type Evidence, type Fact } from './evidence.ts';
 import { History, targetName, type Target } from './history.ts';
 import { Link, type Packet } from './ipc.ts';
@@ -7,6 +7,12 @@ import { snapshotOf, type Snapshot } from './probe.ts';
 
 const statusKey = 'session-doctor';
 const seconds = (t: number) => `${Math.max(0, Math.floor((Date.now() - t) / 1000))} 秒`;
+const formatDuration = (ms: number) => {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), sec = s % 60;
+  return `${m}m${sec}s`;
+};
 function factOf(v: unknown): v is Fact {
   return object(v) && typeof v.key === 'string' && typeof v.fact === 'string' && (v.at === null || Number.isFinite(v.at)) &&
     (v.detail === undefined || typeof v.detail === 'string') && (v.fault === undefined || (typeof v.fault === 'string' && Object.hasOwn(faultText, v.fault)));
@@ -18,10 +24,11 @@ export class Watch {
   leaf: string | null = null; choices: string[] = []; snap?: Snapshot; link?: Link;
   historyOnlyBranch = false;
   note = ''; payload = ''; modelName = ''; diagnosis?: Diagnosis; planState?: Snapshot;
+  focus = ''; periodicMinutes = 0; private periodicTimer?: NodeJS.Timeout;
   redraw?: () => void; approval?: AbortController; job?: AbortController;
   private redrawListeners = new Set<() => void>();
   private live = new Map<string, { f: Fact; source: string }>(); private numbers = new Map<string, number>();
-  private cache?: Evidence[]; private grouped?: Evidence[][]; private counter = 0; private seen = new Set<string>();
+  private cache?: Evidence[]; private grouped?: Evidence[][]; private counter = 0; private seen = new Map<string, number>();
   private heartbeat = 0; private interval?: NodeJS.Timeout; private polling = false; private connecting = false;
   constructor(target: Target, ctx: ExtensionContext) { this.target = target; this.ctx = ctx; }
   get signal() { return this.lifetime.signal; }
@@ -30,7 +37,26 @@ export class Watch {
     if (this.connecting) return '连接中';
     return this.target.instance ? '实时失联 · 状态未知' : '仅历史 · 实时未知';
   }
-  get phase() { return this.snap ? [this.snap.phase, this.snap.outcome].filter(Boolean).join(' · ') : this.connection; }
+  get stageDetail() {
+    if (!this.snap) return '';
+    const elapsed = formatDuration(Date.now() - this.snap.since);
+    if (this.snap.phase === '运行中' && this.snap.tool) return `执行工具 · ${this.snap.tool} ${elapsed}`;
+    return `${this.snap.phase}${this.snap.outcome ? ` · ${this.snap.outcome}` : ` · 已运行 ${elapsed}`}`;
+  }
+  get phase() { return this.snap ? (this.snap.tool ? '执行工具' : this.snap.phase) : this.connection; }
+  setFocus(text: string) { this.focus = label(text, 500).trim(); this.refresh(); }
+  clearFocus() { this.focus = ''; this.refresh(); }
+  setPeriodic(minutes: number, onReport?: (cardText: string) => void) {
+    if (this.periodicTimer) clearInterval(this.periodicTimer);
+    this.periodicMinutes = minutes;
+    if (minutes > 0) {
+      this.periodicTimer = setInterval(async () => {
+        if (await this.runDiagnosis(this.ctx, '', false)) {
+          if (onReport && this.diagnosis) onReport(this.diagnosisCard());
+        }
+      }, minutes * 60_000).unref();
+    }
+  }
   rows() {
     if (this.cache) return this.cache;
     const all = new Map<string, Evidence>();
@@ -49,11 +75,46 @@ export class Watch {
   private emitRedraw() { this.redraw?.(); for (const fn of this.redrawListeners) fn(); }
   refresh() {
     if (this.signal.aborted) return;
-    const latest = this.rows().at(-1), when = this.snap?.since ?? latest?.at;
-    const headline = this.job ? '诊断中' : label(this.note, 44);
-    const recorded = !this.snap && latest ? ` · 最后记录：${label(summary(latest), 44)}` : '';
-    this.ctx.ui.setStatus(statusKey, `医生 · ${targetName(this.target)} · ${this.phase}${recorded}${when ? ` · ${seconds(when)}` : ''}${this.choices.length ? ' · 待选分支' : ''}${headline ? ` · ${headline}` : ''}`);
+    const faultCount = this.timeline().filter(g => g.at(-1)?.fault).length;
+    const diagState = this.job ? '诊断中' : this.planState ? '待批修复' : this.note ? label(this.note, 28) : this.diagnosis ? '已诊断' : '未诊断';
+    this.ctx.ui.setStatus(statusKey, `医生 · ${targetName(this.target)} · ${this.phase} · 错误 ${faultCount} · ${diagState}`);
     this.emitRedraw();
+  }
+  statusCard() {
+    const faultCount = this.timeline().filter(g => g.at(-1)?.fault).length;
+    const recent = this.timeline().at(-1);
+    const recentText = recent ? `[E${recent.at(-1)!.n}] ${summary(recent.at(-1)!)}` : '暂无事件';
+    const diagText = this.diagnosis ? `已诊断` : '未诊断';
+    return `┌ 医生 · ${targetName(this.target)} · ${label(this.target.id.slice(0, 8))} ● ${this.connection} ──┐
+│ 阶段：${this.stageDetail}
+│ 分支：${label(this.leaf)} · 事件 ${this.rows().length} 条 · 错误 ${faultCount} 组
+│ 最近：${recentText}
+│ 诊断：${diagText} · ${this.planState ? '待批准修复' : '无修复方案'}
+│ 方向：${this.focus || '未设定'}
+└──────────────────────────────────────────────┘`;
+  }
+  diagnosisCard() {
+    const d = this.diagnosis;
+    if (!d) return '暂无诊断信息。';
+    const eIds = d.evidenceIds?.join(', ') || '无';
+    return `┌ 诊断 · ${eIds} · ${this.modelName} ──────────────┐
+│ 事实   ${d.fact || '无事实记录'}
+│ 推测   ${d.basis}
+│ 建议   ${d.suggestion}
+│ 验证   ${d.verification}
+${this.focus ? `│ focus 已注入：${this.focus}\n` : ''}│ 修复   ${this.planState ? '可执行方案已就绪（执行 /s-doctor repair 预览批准）' : '无修复方案'}
+└──────────────────────────────────────────────┘`;
+  }
+  reportText() {
+    const rows = this.rows();
+    const timeline = rows.map(e => `[E${e.n}] ${stamp(e.at)} · ${e.source} · ${summary(e)}`).join('\n');
+    return `报告 · ${targetName(this.target)}
+连接：${this.connection}
+阶段：${this.stageDetail}
+方向：${this.focus || '未设定'}
+${this.diagnosis ? `\n诊断:\n${this.diagnosisCard()}\n` : ''}
+时间线:
+${timeline}`;
   }
   private resetBranch(clearLive = true) {
     this.job?.abort(); this.job = undefined; this.approval?.abort(); this.diagnosis = undefined; this.planState = undefined;
@@ -131,17 +192,19 @@ export class Watch {
     if (this.choices.length) return skip('请先选择历史分支。');
     if (this.snap?.phase === '限流等待') return skip('目标仍在限流等待；只观察，不重试。');
     if (!model) return skip('监控端没有可用模型；继续本地监控。');
-    if (!manual && this.seen.has(key)) return skip('同一故障已请求诊断；按 D 可主动重诊。');
-    if (!manual) this.seen.add(key);
+    const now = Date.now();
+    if (!manual && this.seen.has(key) && (now - this.seen.get(key)! < 15 * 60_000)) return skip('同一故障 15 分钟冷却中；执行 /s-doctor diag 可立即重诊');
+    this.seen.set(key, now);
     const job = new AbortController(), initial = this.snap; this.job = job;
     const timeout = setTimeout(() => job.abort(), 45_000);
     this.planState = undefined; this.diagnosis = undefined; this.note = '';
     this.modelName = `${label(model.provider)}/${label(model.id)}`;
-    this.payload = card(this.target.id.slice(0, 8), this.leaf, this.historyOnlyBranch ? '历史分支 · 只读' : this.phase, rows, problem, selected);
+    this.payload = card(this.target.id.slice(0, 8), this.leaf, this.historyOnlyBranch ? '历史分支 · 只读' : this.phase, rows, problem, selected, this.focus);
     try {
       ctx.ui.notify(`诊断模型：${this.modelName}\n本次发送：${this.payload}`, 'info'); this.refresh();
       const result = await diagnose(ctx, model, this.payload, job.signal);
       if (this.signal.aborted || job.signal.aborted) return false;
+      if (noCodeAction(this.focus)) result.action = undefined;
       this.diagnosis = result;
       if (result.action && !this.historyOnlyBranch && initial?.phase === '空闲' && this.snap?.epoch === initial.epoch && this.snap.leaf === initial.leaf && this.snap.rev === initial.rev) this.planState = initial;
       this.note = this.planState ? '有修复方案 · R 预览' : '诊断完成 · 见面板；原任务待验证';
@@ -170,6 +233,7 @@ export class Watch {
   }
   stop() {
     if (this.signal.aborted) return;
+    if (this.periodicTimer) clearInterval(this.periodicTimer);
     this.lifetime.abort(); this.job?.abort(); this.approval?.abort(); clearInterval(this.interval); this.link?.close();
     this.diagnosis = undefined; this.planState = undefined; this.redraw = undefined; this.redrawListeners.clear(); this.ctx.ui.setStatus(statusKey, undefined);
   }

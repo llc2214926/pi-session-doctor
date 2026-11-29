@@ -12,7 +12,7 @@ import { excerpt, label, stamp, summary, type Evidence } from './evidence.ts';
 import { targetName } from './history.ts';
 import { messageOf, type Watch } from './watch.ts';
 
-export type PanelTab = 'overview' | 'history' | 'diagnosis';
+export type PanelTab = 'overview' | 'timeline' | 'diagnosis' | 'repair';
 export interface PanelController {
   setTab(tab: PanelTab): void;
   setHidden(hidden: boolean): void;
@@ -272,7 +272,7 @@ export async function panel(
     }
     return;
   }
-  const tabs: PanelTab[] = ['overview', 'history', 'diagnosis'];
+  const tabs: PanelTab[] = ['overview', 'timeline', 'diagnosis', 'repair'];
   let handle: OverlayHandle | undefined;
   let closed = false;
   return ctx.ui.custom<void>((tui, theme, kb, done) => {
@@ -313,7 +313,7 @@ export async function panel(
       }
     };
     const openGroupDetail = (group: Evidence[], groupIdx?: number) => {
-      tab = 'history';
+      tab = 'timeline';
       if (groupIdx !== undefined) historyIndex = groupIdx;
       detailKey = `E${group.at(-1)!.n}`;
       occIndex = group.length - 1;
@@ -391,8 +391,9 @@ export async function panel(
         });
         box.line([
           tabChip('overview', '1', '概览'), { text: ' ' },
-          tabChip('history', '2', `历史(${groups.length})`), { text: ' ' },
-          tabChip('diagnosis', '3', `诊断${diagTag}`),
+          tabChip('timeline', '2', `时间线(${groups.length})`), { text: ' ' },
+          tabChip('diagnosis', '3', `诊断${diagTag}`), { text: ' ' },
+          tabChip('repair', '4', `修复${w.planState ? '!' : ''}`),
         ]);
         box.sep();
 
@@ -432,7 +433,7 @@ export async function panel(
           }
           if (w.job) pushWrapped(`诊断中：${w.modelName}`, 'accent');
           if (w.note) pushWrapped(`说明：${excerpt(w.note, 200)}`, w.planState ? 'success' : 'warning');
-        } else if (tab === 'history') {
+        } else if (tab === 'timeline') {
           const activeGroup = detailKey ? groups.find(g => `E${g.at(-1)!.n}` === detailKey) : undefined;
           if (activeGroup) {
             occIndex = Math.max(0, Math.min(activeGroup.length - 1, occIndex));
@@ -471,7 +472,7 @@ export async function panel(
               pushWrapped(text, selected ? 'accent' : e.fault ? 'error' : undefined, () => openGroupDetail(g, idx));
             });
           }
-        } else {
+        } else if (tab === 'diagnosis') {
           const modelLabel = ctx.model ? `${label(ctx.model.provider)}/${label(ctx.model.id)}` : '未选择模型';
           pushWrapped(`诊断模型：${modelLabel}`);
           const actionsRow: Segment[] = [
@@ -505,7 +506,7 @@ export async function panel(
         const maxOverlayLines = Math.max(10, Math.floor(tui.terminal.rows * 0.62));
         bodyHeight = Math.max(1, Math.min(18, maxOverlayLines - 7));
         maxScroll = Math.max(0, bodyRows.length - bodyHeight);
-        if (tab === 'history' && !detailKey && groups.length && focused) {
+        if (tab === 'timeline' && !detailKey && groups.length && focused) {
           // Keep selected history item in view during keyboard navigation
           const firstRow = bodyRows.findIndex(r => r.segments.some(s => s.text.startsWith('▸ ')));
           if (firstRow >= 0) {
@@ -530,7 +531,7 @@ export async function panel(
           { text: theme.fg('accent', '[D诊断]'), action: runQuickDiag },
         ];
         if (w.planState) bar.push({ text: ' ' }, { text: theme.fg('success', '[R修复]'), action: runRepair });
-        bar.push({ text: ' ' }, { text: theme.fg('accent', '[H历史]'), action: () => setTab('history') });
+        bar.push({ text: ' ' }, { text: theme.fg('accent', '[H时间线]'), action: () => setTab('timeline') });
         if (w.choices.length || w.history.tips.size > 1) {
           bar.push({ text: ' ' }, { text: theme.fg('warning', '[B分支]'), action: runBranch });
         }
@@ -562,7 +563,7 @@ export async function panel(
           return;
         }
         if (kb.matches(data, 'tui.select.cancel')) {
-          if (tab === 'history' && detailKey) { detailKey = undefined; scroll = 0; redraw(); return; }
+          if (tab === 'timeline' && detailKey) { detailKey = undefined; scroll = 0; redraw(); return; }
           if (handle) { handle.unfocus(); redraw(); return; }
           finish();
           return;
@@ -570,20 +571,21 @@ export async function panel(
         if (k === 'q' || k === 'x') { hideOrClose(); return; }
         if (k === 's') { stop(); finish(); return; }
         if (k === '1') { setTab('overview'); return; }
-        if (k === '2' || k === 'h') { setTab('history'); return; }
+        if (k === '2' || k === 'h') { setTab('timeline'); return; }
         if (k === '3') { setTab('diagnosis'); return; }
+        if (k === '4') { setTab('repair'); return; }
         if (matchesKey(data, 'left')) { setTab(tabs[(tabs.indexOf(tab) + 2) % tabs.length]); return; }
         if (matchesKey(data, 'right')) { setTab(tabs[(tabs.indexOf(tab) + 1) % tabs.length]); return; }
         if (k === 'd') { runQuickDiag(); return; }
         if (k === 'e') {
-          const activeGroup = tab === 'history' && detailKey ? groups.find(g => `E${g.at(-1)!.n}` === detailKey) : undefined;
+          const activeGroup = tab === 'timeline' && detailKey ? groups.find(g => `E${g.at(-1)!.n}` === detailKey) : undefined;
           runExcerptDiag(activeGroup?.[occIndex]);
           return;
         }
         if (k === 'r') { runRepair(); return; }
         if (k === 'b') { runBranch(); return; }
 
-        if (tab === 'history') {
+        if (tab === 'timeline') {
           const activeGroup = detailKey ? groups.find(g => `E${g.at(-1)!.n}` === detailKey) : undefined;
           if (activeGroup) {
             if (k === '[') { occIndex = (occIndex - 1 + activeGroup.length) % activeGroup.length; scroll = 0; redraw(); return; }

@@ -8,25 +8,25 @@ import { startProbe } from './probe.ts';
 import { historyView, panel, pickBranch, quickDiagnosis, review, startFix, type PanelController, type PanelTab } from './ui.ts';
 import { Watch, messageOf } from './watch.ts';
 
-type Mode = 'watch' | 'fix' | 'stop' | 'panel' | 'history' | 'diag' | 'repair' | 'show' | 'hide' | 'focus' | 'branch';
-const toolSchema = Type.Object({ action: Type.Enum(['watch', 'fix', 'history', 'panel', 'stop'] as const),
-  target: Type.Optional(Type.String({ description: '会话名、ID、唯一 ID 前缀或目录。上下文中明确指当前监控目标可省略。' })),
+type Mode = 'watch' | 'status' | 'report' | 'focus' | 'diag' | 'repair' | 'branch' | 'stop' | 'fix' | 'hide' | 'show' | 'panel' | 'history';
+const toolSchema = Type.Object({ action: Type.Enum(['watch', 'status', 'report', 'focus', 'diag', 'repair', 'branch', 'stop', 'fix'] as const),
+  target: Type.Optional(Type.String({ description: '会话名、ID、唯一 ID 前缀或目录。' })),
+  focus: Type.Optional(Type.String({ description: '诊断转向提示 (focus 动作) 或 "clear"' })),
+  intervalMinutes: Type.Optional(Type.Number({ description: '每 N 分钟执行周期诊断 (diag 动作, 0 禁用, 1-120 有效)' })),
   problem: Type.Optional(Type.String({ description: '用户描述的问题摘要；不要粘贴聊天、源码或凭据。', maxLength: 240 })) });
 type ToolParams = Static<typeof toolSchema>;
-const usage = '用法：/s-doctor [watch [会话] | fix [会话] | diag | history | repair | branch | show | hide | focus | stop]';
+const usage = '用法：/s-doctor [watch [会话] | status | report | focus [提示|clear] | diag [N分钟|off] | repair | branch [ID] | stop]';
 const subcommands = [
   { value: 'watch', label: 'watch', description: '观察本机会话并打开浮窗' },
-  { value: 'fix', label: 'fix', description: '观察会话并请求诊断' },
-  { value: 'diag', label: 'diag', description: '立即对当前目标快速诊断' },
-  { value: 'history', label: 'history', description: '在浮窗打开历史事件列表' },
-  { value: 'repair', label: 'repair', description: '预览并批准当前修复方案' },
-  { value: 'branch', label: 'branch', description: '切换当前目标的历史分支' },
-  { value: 'show', label: 'show', description: '显示诊断浮窗' },
-  { value: 'hide', label: 'hide', description: '收起浮窗（后台继续监控）' },
-  { value: 'focus', label: 'focus', description: '聚焦浮窗以键盘操作' },
-  { value: 'stop', label: 'stop', description: '停止监控并关闭浮窗' },
+  { value: 'status', label: 'status', description: '获取机器友好状态' },
+  { value: 'report', label: 'report', description: '获取完整证据报告' },
+  { value: 'focus', label: 'focus', description: '设定诊断方向转向' },
+  { value: 'diag', label: 'diag', description: '立即或周期执行诊断' },
+  { value: 'repair', label: 'repair', description: '预览并批准修复方案' },
+  { value: 'branch', label: 'branch', description: '切换历史分支' },
+  { value: 'stop', label: 'stop', description: '停止监控' },
 ];
-const aliases: Record<string, Mode> = { d: 'diag', h: 'history', r: 'repair', b: 'branch' };
+const aliases: Record<string, Mode> = { s: 'status', rpt: 'report', d: 'diag', r: 'repair', b: 'branch', h: 'history', p: 'panel' };
 const same = (a: Target, b: Target) => a.id === b.id && a.instance === b.instance && a.file === b.file;
 export default function (pi: ExtensionAPI) {
   const version = /^([1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(VERSION);
@@ -73,12 +73,42 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('session_shutdown', () => { stop(); closeProbe?.(); closeProbe = undefined; dir = undefined; });
 
-  async function route(ctx: ExtensionContext, mode: Mode, query = '', problem = '', forcePicker = false, caller?: AbortSignal) {
+  async function route(ctx: ExtensionContext, mode: Mode, query = '', problem = '', forcePicker = false, caller?: AbortSignal, toolParams?: ToolParams) {
     if (mode === 'stop') { stop(); return '监控已停止；目标会话未中断。'; }
     if (mode === 'hide') {
       if (!panelCtrl) return '诊断浮窗当前未打开。';
       panelCtrl.setHidden(true);
       return '诊断浮窗已收起；状态栏继续观察（执行 /s-doctor show 重新打开）。';
+    }
+    // New commands
+    if (mode === 'status') {
+        if (!current) return '当前未监控任何会话。可执行 /s-doctor [目标] 开始观察。';
+        return current.statusCard();
+    }
+    if (mode === 'report') {
+        if (!current) return '当前未监控任何会话。';
+        return current.reportText();
+    }
+    if (mode === 'focus') {
+        if (!current) return '当前未监控任何会话。';
+        const focusQuery = toolParams?.focus ?? query;
+        if (!focusQuery || focusQuery.toLowerCase() === 'clear') { current.clearFocus(); return '✓ 诊断方向已清除'; }
+        current.setFocus(focusQuery);
+        return `✓ 诊断方向已设定（sticky · 影响后续每次诊断）：${current.focus}`;
+    }
+    if (mode === 'diag') {
+        if (!current) return '当前未监控任何会话。';
+        const interval = toolParams?.intervalMinutes ?? 0;
+        if (interval > 0) {
+            current.setPeriodic(interval, cardText => pi.sendMessage({ customType: 'session-doctor', content: cardText, display: true }, { triggerTurn: false }));
+            return `✓ 周期诊断已开启（每 ${interval} 分钟）· 同故障冷却 15 分钟 · 结果将主动汇报`;
+        }
+        if (query.match(/(?:off|stop|clear|关闭)/i)) {
+            current.setPeriodic(0);
+            return '✓ 周期诊断已关闭';
+        }
+        const success = await current.runDiagnosis(ctx, problem, true);
+        return success ? current.diagnosisCard() : (current.note || '诊断失败。');
     }
     selection?.abort(); const flow = new AbortController(); selection = flow;
     const signal = caller ? AbortSignal.any([caller, flow.signal]) : flow.signal;
@@ -106,7 +136,7 @@ export default function (pi: ExtensionAPI) {
         if (!exact) {
           const options = found.map((c, i) => `${i + 1}. ${targetLabel(c, found)}`);
           if (!ctx.hasUI) return `请选择会话（用完整 ID 再试）：\n${options.slice(0, 100).join('\n')}`;
-          const answer = await ctx.ui.select(mode === 'fix' || mode === 'diag' ? '选择要诊断的会话' : '选择要观察的会话', options, { signal });
+          const answer = await ctx.ui.select((mode as string) === 'fix' || (mode as string) === 'diag' ? '选择要诊断的会话' : '选择要观察的会话', options, { signal });
           signal.throwIfAborted();
           const i = options.indexOf(answer ?? ''); if (i < 0) return '已取消选择。'; t = found[i];
         }
@@ -139,7 +169,7 @@ export default function (pi: ExtensionAPI) {
         if (current !== w) return '监控已停止。';
         return `医生 · ${targetName(w.target)} · ${w.phase}${w.note ? ` · ${w.note}` : ''}`;
       }
-      if (mode === 'diag') {
+      if ((mode as string) === 'diag') {
         if (!ctx.hasUI) return '请在交互终端查看诊断。';
         if (ctx.mode === 'tui') openFloating(ctx, w, 'diagnosis', false);
         quickDiagnosis(ctx, w);
@@ -157,7 +187,7 @@ export default function (pi: ExtensionAPI) {
       } else if (ctx.mode === 'tui') {
         const tab: PanelTab = mode === 'history' ? 'history' : 'overview';
         const alreadyVisible = openPanel === w && panelCtrl && !panelCtrl.isHidden();
-        const shouldFocus = mode === 'focus' || (mode === 'panel' && !caller && alreadyVisible && !panelCtrl!.isFocused());
+        const shouldFocus = (mode as string) === 'focus' || (mode === 'panel' && !caller && alreadyVisible && !panelCtrl!.isFocused());
         openFloating(ctx, w, tab, Boolean(shouldFocus));
       } else if (mode === 'history' || mode === 'panel') {
         if (!ctx.hasUI) return '历史与面板需要交互终端。';
@@ -168,7 +198,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (current !== w) return '监控已停止。';
       const diagnosisStatus = w.job ? '正在诊断' : w.note;
-      const summary = `医生 · ${targetName(w.target)} · ${w.phase}${mode === 'fix' || mode === 'diag' ? ` · ${diagnosisStatus}` : ''}`;
+      const summary = `医生 · ${targetName(w.target)} · ${w.phase}${['fix', 'diag'].includes(mode) ? ` · ${diagnosisStatus}` : ''}`;
       if (!caller) return summary;
       const recent = w.timeline().slice(-5).map(g => {
         const e = g.at(-1)!;
@@ -209,7 +239,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: ['用户要求盯着、诊断、修复另一个 Pi 会话、查看其历史或停止监控时用 session_doctor；不要自行搜索聊天文件或重放任务。'],
     parameters: toolSchema,
     async execute(_id, p: ToolParams, signal, _update, ctx) {
-      const text = await route(ctx, p.action, p.target, p.problem, false, signal);
+      const text = await route(ctx, p.action, p.target, p.problem, false, signal, p);
       return { content: [{ type: 'text', text }], details: undefined };
     },
   });

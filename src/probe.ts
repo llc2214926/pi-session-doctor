@@ -9,16 +9,18 @@ import { announce, privateSocket, receive, send, socketPath, type Packet } from 
 import { applyFile, prepareFile } from './repair.ts';
 
 export type Phase = '空闲' | '运行中' | '等待用户确认' | '限流等待' | '压缩中';
-export interface Snapshot { id: string; instance: string; leaf: string | null; epoch: number; rev: number; phase: Phase; since: number; outcome: string }
+export interface Snapshot { id: string; instance: string; leaf: string | null; epoch: number; rev: number; phase: Phase; since: number; outcome: string; tool?: string; toolSince?: number }
 export function snapshotOf(v: unknown): v is Snapshot {
   return object(v) && typeof v.id === 'string' && typeof v.instance === 'string' && (v.leaf === null || typeof v.leaf === 'string') &&
     Number.isSafeInteger(v.epoch) && Number.isSafeInteger(v.rev) && Number.isFinite(v.since) && typeof v.outcome === 'string' &&
+    (v.tool === undefined || typeof v.tool === 'string') && (v.toolSince === undefined || Number.isFinite(v.toolSince)) &&
     ['空闲', '运行中', '等待用户确认', '限流等待', '压缩中'].includes(String(v.phase));
 }
 const runtimeError = (e: unknown) => e instanceof Error && !('code' in e) ? label(e.message, 250) : '文件或运行环境不可用；未能完成操作。';
 export async function startProbe(pi: ExtensionAPI, ctx: ExtensionContext, dir: string) {
   const sm = ctx.sessionManager, id = sm.getSessionId(), instance = randomBytes(12).toString('hex'), path = socketPath(dir, instance);
   const clients = new Set<Socket>(), subs = new Map<Socket, () => void>(), off: (() => void)[] = [];
+  const activeTools = new Map<string, { name: string; since: number }>();
   let active = true, running = !ctx.isIdle(), waiting = false, compacting = false, rate = false, overflow = false;
   let outcome = '', since = Date.now(), epoch = 0, rev = 0, serial = 0;
   const state = (): Snapshot => {
@@ -26,8 +28,12 @@ export async function startProbe(pi: ExtensionAPI, ctx: ExtensionContext, dir: s
     if (waiting) phase = '等待用户确认';
     else if (compacting) phase = '压缩中';
     else if (rate) phase = '限流等待';
-    else if (running || !ctx.isIdle() || ctx.hasPendingMessages()) phase = '运行中';
-    return { id, instance, leaf: sm.getLeafId(), epoch, rev, outcome, since, phase };
+    else if (running || activeTools.size > 0 || !ctx.isIdle() || ctx.hasPendingMessages()) phase = '运行中';
+    let currentTool: { name: string; since: number } | undefined;
+    for (const item of activeTools.values()) currentTool = item;
+    const snap: Snapshot = { id, instance, leaf: sm.getLeafId(), epoch, rev, outcome, since, phase };
+    if (phase === '运行中' && currentTool) { snap.tool = currentTool.name; snap.toolSince = currentTool.since; }
+    return snap;
   };
   const push = (fact?: Fact) => { if (subs.size) { const snap = state(); for (const s of subs.keys()) send(s, { t: 'state', state: snap, fact }); } };
   const event = (fact: string): Fact => ({ fact, at: Date.now(), key: `live:${instance}:${++serial}` });
@@ -111,12 +117,20 @@ export async function startProbe(pi: ExtensionAPI, ctx: ExtensionContext, dir: s
   } catch (e) { close(); throw e; }
   off.push(
     pi.on('session_info_changed', () => register()),
-    pi.on('agent_start', () => { running = true; rate = false; outcome = ''; changed('运行开始'); }),
-    pi.on('agent_settled', e => { running = false; rate = false; if (e.aborted) outcome = '已取消'; changed(`最终空闲${outcome ? ` · ${outcome}` : ''}`); register(); }),
+    pi.on('agent_start', () => { activeTools.clear(); running = true; rate = false; outcome = ''; changed('运行开始'); }),
+    pi.on('agent_settled', e => { activeTools.clear(); running = false; rate = false; if (e.aborted) outcome = '已取消'; changed(`最终空闲${outcome ? ` · ${outcome}` : ''}`); register(); }),
     pi.on('ui_prompt_start', () => { waiting = true; changed('等待用户确认'); }),
     pi.on('ui_prompt_end', () => { waiting = false; changed('确认等待结束'); }),
-    pi.on('tool_execution_start', e => { if (subs.size) push(toolStart(e.toolCallId, Date.now(), e.toolName, e.args)); }),
-    pi.on('tool_execution_end', e => { if (subs.size) push(toolEnd(e.toolCallId, Date.now(), e.toolName, e.result, e.isError, e.durationMs)); }),
+    pi.on('tool_execution_start', e => {
+      const now = Date.now();
+      activeTools.set(e.toolCallId, { name: label(e.toolName, 40) || '未知', since: now });
+      if (subs.size) push(toolStart(e.toolCallId, now, e.toolName, e.args));
+    }),
+    pi.on('tool_execution_end', e => {
+      const now = Date.now();
+      activeTools.delete(e.toolCallId);
+      if (subs.size) push(toolEnd(e.toolCallId, now, e.toolName, e.result, e.isError, e.durationMs));
+    }),
     pi.on('turn_end', e => {
       if (e.outcome === 'error') outcome = '上一轮失败';
       else if (e.outcome === 'aborted') outcome = '已取消';
