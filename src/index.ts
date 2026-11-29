@@ -1,6 +1,5 @@
 import { basename } from 'node:path';
 import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { Key } from '@earendil-works/pi-tui';
 import { Type, type Static } from 'typebox';
 import { label, stamp, summary as summaryOf } from './evidence.ts';
 import { discover, matches, roots, targetLabel, targetName, type Target } from './history.ts';
@@ -79,7 +78,7 @@ export default function (pi: ExtensionAPI) {
     if (mode === 'hide') {
       if (!panelCtrl) return '诊断浮窗当前未打开。';
       panelCtrl.setHidden(true);
-      return '诊断浮窗已收起；状态栏继续观察（Ctrl+Shift+S 或 /s-doctor show 重新打开）。';
+      return '诊断浮窗已收起；状态栏继续观察（执行 /s-doctor show 重新打开）。';
     }
     selection?.abort(); const flow = new AbortController(); selection = flow;
     const signal = caller ? AbortSignal.any([caller, flow.signal]) : flow.signal;
@@ -180,17 +179,6 @@ export default function (pi: ExtensionAPI) {
     } catch (e) { return signal.aborted ? '操作已取消。' : messageOf(e); }
     finally { if (selection === flow) selection = undefined; }
   }
-  pi.registerShortcut(Key.ctrlShift('s'), {
-    description: '会话医生：打开/显示/切换浮窗焦点',
-    handler: async ctx => {
-      if (!ctx.hasUI || ctx.mode !== 'tui') return;
-      if (!current) { await route(ctx, 'panel'); return; }
-      if (!panelCtrl || openPanel !== current) { openFloating(ctx, current, 'overview', true); return; }
-      if (panelCtrl.isHidden()) { panelCtrl.setHidden(false); panelCtrl.focus(); return; }
-      if (panelCtrl.isFocused()) panelCtrl.unfocus();
-      else panelCtrl.focus();
-    },
-  });
   pi.registerCommand('s-doctor', {
     description: '在此终端以非阻塞浮窗观察、诊断另一个本机会话。' + usage,
     getArgumentCompletions(prefix) {

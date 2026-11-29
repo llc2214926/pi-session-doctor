@@ -1,6 +1,5 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import {
-  Key,
   decodeKittyPrintable,
   matchesKey,
   truncateToWidth,
@@ -541,7 +540,7 @@ export async function panel(
 
         const hint = focused
           ? '1-3切页 ↑↓滚动 Enter详 D诊 E摘录 R修 Esc回输入 Q隐藏 S停'
-          : '可继续输入 · Ctrl+Shift+S 聚焦 · 滚轮/点击可操作';
+          : '可继续输入 · 点击[聚焦]切入 · 滚轮/点击可操作';
         box.line([{ text: theme.fg('dim', hint) }]);
         box.bottom();
         return out.map(s => truncateToWidth(s, width));
@@ -558,7 +557,7 @@ export async function panel(
         const groups = w.timeline().toReversed();
         historyIndex = groups.length ? Math.max(0, Math.min(groups.length - 1, historyIndex)) : 0;
         const k = keyChar(data);
-        if (matchesKey(data, Key.ctrlShift('s')) || matchesKey(data, 'tab')) {
+        if (matchesKey(data, 'tab')) {
           if (handle) { handle.unfocus(); redraw(); }
           return;
         }
