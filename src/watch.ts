@@ -19,6 +19,7 @@ export class Watch {
   historyOnlyBranch = false;
   note = ''; payload = ''; modelName = ''; diagnosis?: Diagnosis; planState?: Snapshot;
   redraw?: () => void; approval?: AbortController; job?: AbortController;
+  private redrawListeners = new Set<() => void>();
   private live = new Map<string, { f: Fact; source: string }>(); private numbers = new Map<string, number>();
   private cache?: Evidence[]; private grouped?: Evidence[][]; private counter = 0; private seen = new Set<string>();
   private heartbeat = 0; private interval?: NodeJS.Timeout; private polling = false; private connecting = false;
@@ -44,13 +45,15 @@ export class Watch {
   }
   timeline() { return this.grouped ??= groups(this.rows()); }
   private dirty() { this.cache = undefined; this.grouped = undefined; }
+  onRedraw(fn: () => void) { this.redrawListeners.add(fn); return () => { this.redrawListeners.delete(fn); }; }
+  private emitRedraw() { this.redraw?.(); for (const fn of this.redrawListeners) fn(); }
   refresh() {
     if (this.signal.aborted) return;
     const latest = this.rows().at(-1), when = this.snap?.since ?? latest?.at;
     const headline = this.job ? '诊断中' : label(this.note, 44);
     const recorded = !this.snap && latest ? ` · 最后记录：${label(summary(latest), 44)}` : '';
     this.ctx.ui.setStatus(statusKey, `医生 · ${targetName(this.target)} · ${this.phase}${recorded}${when ? ` · ${seconds(when)}` : ''}${this.choices.length ? ' · 待选分支' : ''}${headline ? ` · ${headline}` : ''}`);
-    this.redraw?.();
+    this.emitRedraw();
   }
   private resetBranch(clearLive = true) {
     this.job?.abort(); this.job = undefined; this.approval?.abort(); this.diagnosis = undefined; this.planState = undefined;
@@ -107,7 +110,7 @@ export class Watch {
             if (p.t !== 'memory' || prior?.source !== '实时') this.live.set(p.fact.key, { f: p.fact, source: p.t === 'memory' ? '内存历史' : '实时' });
             this.dirty();
           }
-          this.redraw?.();
+          this.emitRedraw();
         }, () => {
           done(); if (this.signal.aborted) return;
           this.connecting = false; this.snap = undefined; this.approval?.abort(); this.planState = undefined; this.follow(); this.dirty(); this.refresh();
@@ -168,7 +171,7 @@ export class Watch {
   stop() {
     if (this.signal.aborted) return;
     this.lifetime.abort(); this.job?.abort(); this.approval?.abort(); clearInterval(this.interval); this.link?.close();
-    this.diagnosis = undefined; this.planState = undefined; this.redraw = undefined; this.ctx.ui.setStatus(statusKey, undefined);
+    this.diagnosis = undefined; this.planState = undefined; this.redraw = undefined; this.redrawListeners.clear(); this.ctx.ui.setStatus(statusKey, undefined);
   }
   view() {
     const rows = this.rows(), fault = rows.findLast(e => e.fault), recent = rows.at(-1), d = this.diagnosis;

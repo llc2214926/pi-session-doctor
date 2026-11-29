@@ -1,19 +1,33 @@
 import { basename } from 'node:path';
 import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { Key } from '@earendil-works/pi-tui';
 import { Type, type Static } from 'typebox';
 import { label, stamp, summary as summaryOf } from './evidence.ts';
 import { discover, matches, roots, targetLabel, targetName, type Target } from './history.ts';
 import { privateDir, registrations } from './ipc.ts';
 import { startProbe } from './probe.ts';
-import { historyView, panel, pickBranch, startFix } from './ui.ts';
+import { historyView, panel, pickBranch, quickDiagnosis, review, startFix, type PanelController, type PanelTab } from './ui.ts';
 import { Watch, messageOf } from './watch.ts';
 
-type Mode = 'watch' | 'fix' | 'stop' | 'panel' | 'history';
+type Mode = 'watch' | 'fix' | 'stop' | 'panel' | 'history' | 'diag' | 'repair' | 'show' | 'hide' | 'focus' | 'branch';
 const toolSchema = Type.Object({ action: Type.Enum(['watch', 'fix', 'history', 'panel', 'stop'] as const),
   target: Type.Optional(Type.String({ description: '会话名、ID、唯一 ID 前缀或目录。上下文中明确指当前监控目标可省略。' })),
   problem: Type.Optional(Type.String({ description: '用户描述的问题摘要；不要粘贴聊天、源码或凭据。', maxLength: 240 })) });
 type ToolParams = Static<typeof toolSchema>;
-const usage = '用法：/s-doctor [watch [会话] | fix [会话] | stop]';
+const usage = '用法：/s-doctor [watch [会话] | fix [会话] | diag | history | repair | branch | show | hide | focus | stop]';
+const subcommands = [
+  { value: 'watch', label: 'watch', description: '观察本机会话并打开浮窗' },
+  { value: 'fix', label: 'fix', description: '观察会话并请求诊断' },
+  { value: 'diag', label: 'diag', description: '立即对当前目标快速诊断' },
+  { value: 'history', label: 'history', description: '在浮窗打开历史事件列表' },
+  { value: 'repair', label: 'repair', description: '预览并批准当前修复方案' },
+  { value: 'branch', label: 'branch', description: '切换当前目标的历史分支' },
+  { value: 'show', label: 'show', description: '显示诊断浮窗' },
+  { value: 'hide', label: 'hide', description: '收起浮窗（后台继续监控）' },
+  { value: 'focus', label: 'focus', description: '聚焦浮窗以键盘操作' },
+  { value: 'stop', label: 'stop', description: '停止监控并关闭浮窗' },
+];
+const aliases: Record<string, Mode> = { d: 'diag', h: 'history', r: 'repair', b: 'branch' };
 const same = (a: Target, b: Target) => a.id === b.id && a.instance === b.instance && a.file === b.file;
 export default function (pi: ExtensionAPI) {
   const version = /^([1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(VERSION);
@@ -22,8 +36,37 @@ export default function (pi: ExtensionAPI) {
   }
 
   let dir: string | undefined, closeProbe: (() => void) | undefined, current: Watch | undefined;
-  let selection: AbortController | undefined, openPanel: Watch | undefined;
-  function stop() { selection?.abort(); selection = undefined; current?.stop(); current = undefined; }
+  let selection: AbortController | undefined, openPanel: Watch | undefined, panelCtrl: PanelController | undefined;
+  function closeFloating() { panelCtrl?.close(); panelCtrl = undefined; openPanel = undefined; }
+  function stop() { selection?.abort(); selection = undefined; closeFloating(); current?.stop(); current = undefined; }
+  function openFloating(ctx: ExtensionContext, w: Watch, tab: PanelTab = 'overview', focus = false) {
+    if (!ctx.hasUI || ctx.mode !== 'tui' || w.signal.aborted) return;
+    if (openPanel === w && panelCtrl) {
+      panelCtrl.setTab(tab);
+      panelCtrl.setHidden(false);
+      if (focus) panelCtrl.focus();
+      return;
+    }
+    if (openPanel && openPanel !== w) closeFloating();
+    openPanel = w;
+    const stopThis = () => { if (current === w) stop(); };
+    void panel(ctx, w, stopThis, {
+      initialTab: tab,
+      onController: ctrl => {
+        if (current === w && openPanel === w) {
+          panelCtrl = ctrl;
+          if (focus) ctrl.focus();
+        } else ctrl.close();
+      },
+    }).finally(() => { if (openPanel === w) { openPanel = undefined; panelCtrl = undefined; } });
+  }
+  async function withHiddenFloating<T>(w: Watch, fn: () => Promise<T>) {
+    const ctrl = openPanel === w ? panelCtrl : undefined;
+    const wasHidden = ctrl?.isHidden() ?? true;
+    if (ctrl && !wasHidden) ctrl.setHidden(true);
+    try { return await fn(); }
+    finally { if (ctrl && !wasHidden && current === w) ctrl.setHidden(false); }
+  }
   pi.on('session_start', async (_, ctx) => {
     closeProbe?.(); closeProbe = undefined;
     try { dir = privateDir(getAgentDir()); closeProbe = await startProbe(pi, ctx, dir); }
@@ -33,11 +76,19 @@ export default function (pi: ExtensionAPI) {
 
   async function route(ctx: ExtensionContext, mode: Mode, query = '', problem = '', forcePicker = false, caller?: AbortSignal) {
     if (mode === 'stop') { stop(); return '监控已停止；目标会话未中断。'; }
+    if (mode === 'hide') {
+      if (!panelCtrl) return '诊断浮窗当前未打开。';
+      panelCtrl.setHidden(true);
+      return '诊断浮窗已收起；状态栏继续观察（Ctrl+Shift+S 或 /s-doctor show 重新打开）。';
+    }
     selection?.abort(); const flow = new AbortController(); selection = flow;
     const signal = caller ? AbortSignal.any([caller, flow.signal]) : flow.signal;
     try {
       const q = query.trim();
       if (q || forcePicker || !current) {
+        if (!q && !forcePicker && !current && (mode === 'repair' || mode === 'branch')) {
+          return '当前没有监控中的会话；请先执行 /s-doctor watch。';
+        }
         const ownId = ctx.sessionManager.getSessionId();
         const probes = (dir ? registrations(dir) : []).filter(t => t.id !== ownId).sort((a, b) => b.activity - a.activity);
         let found: Target[], exact = false;
@@ -56,7 +107,7 @@ export default function (pi: ExtensionAPI) {
         if (!exact) {
           const options = found.map((c, i) => `${i + 1}. ${targetLabel(c, found)}`);
           if (!ctx.hasUI) return `请选择会话（用完整 ID 再试）：\n${options.slice(0, 100).join('\n')}`;
-          const answer = await ctx.ui.select(mode === 'fix' ? '选择要诊断的会话' : '选择要观察的会话', options, { signal });
+          const answer = await ctx.ui.select(mode === 'fix' || mode === 'diag' ? '选择要诊断的会话' : '选择要观察的会话', options, { signal });
           signal.throwIfAborted();
           const i = options.indexOf(answer ?? ''); if (i < 0) return '已取消选择。'; t = found[i];
         }
@@ -68,20 +119,48 @@ export default function (pi: ExtensionAPI) {
             const ok = ctx.hasUI && await ctx.ui.confirm('更换监控目标？', `先停止观察 ${targetName(prior.target)}，再连接 ${targetName(t)}。不会中断任何目标任务。`, { signal });
             signal.throwIfAborted(); if (!ok) return '仍在观察原会话。';
           }
-          signal.throwIfAborted(); prior?.stop();
+          signal.throwIfAborted(); closeFloating(); prior?.stop();
           const w = new Watch(t, ctx); current = w;
           try { await w.start(dir); } catch (e) { if (current === w) { w.stop(); current = undefined; } throw e; }
         }
       }
       signal.throwIfAborted(); const w = current!;
-      if (w.choices.length && (!ctx.hasUI || !await pickBranch(ctx, w))) return '分支未选定；可在面板按 H 选择。';
+      if (mode === 'branch') {
+        if (!ctx.hasUI) return '请在交互终端选择历史分支。';
+        const tips = w.choices.length ? w.choices : [...w.history.tips];
+        await withHiddenFloating(w, () => pickBranch(ctx, w, tips));
+        return `医生 · ${targetName(w.target)} · ${w.phase}`;
+      }
+      if (w.choices.length && (!ctx.hasUI || !await withHiddenFloating(w, () => pickBranch(ctx, w)))) return '分支未选定；可在浮窗按 B 选择。';
       signal.throwIfAborted(); w.signal.throwIfAborted();
       const stopThis = () => { if (current === w) stop(); };
-      if (mode === 'fix') {
-        if (!ctx.hasUI) return '请在可预览摘要与修复的交互终端使用 fix。';
-        startFix(ctx, w, problem, stopThis, () => openPanel === w || (selection !== undefined && selection !== flow));
+      if (mode === 'repair') {
+        if (!ctx.hasUI) return '请在可预览摘要与修复的交互终端使用 repair。';
+        await withHiddenFloating(w, () => review(ctx, w, stopThis));
+        if (current !== w) return '监控已停止。';
+        return `医生 · ${targetName(w.target)} · ${w.phase}${w.note ? ` · ${w.note}` : ''}`;
       }
-      if (mode === 'history' || mode === 'panel') {
+      if (mode === 'diag') {
+        if (!ctx.hasUI) return '请在交互终端查看诊断。';
+        if (ctx.mode === 'tui') openFloating(ctx, w, 'diagnosis', false);
+        quickDiagnosis(ctx, w);
+      } else if (mode === 'fix') {
+        if (!ctx.hasUI) return '请在可预览摘要与修复的交互终端使用 fix。';
+        if (ctx.mode === 'tui') openFloating(ctx, w, 'diagnosis', false);
+        startFix(
+          ctx,
+          w,
+          problem,
+          stopThis,
+          () => openPanel === w || (selection !== undefined && selection !== flow),
+          () => { if (openPanel === w && panelCtrl) { panelCtrl.setTab('diagnosis'); panelCtrl.setHidden(false); } },
+        );
+      } else if (ctx.mode === 'tui') {
+        const tab: PanelTab = mode === 'history' ? 'history' : 'overview';
+        const alreadyVisible = openPanel === w && panelCtrl && !panelCtrl.isHidden();
+        const shouldFocus = mode === 'focus' || (mode === 'panel' && !caller && alreadyVisible && !panelCtrl!.isFocused());
+        openFloating(ctx, w, tab, Boolean(shouldFocus));
+      } else if (mode === 'history' || mode === 'panel') {
         if (!ctx.hasUI) return '历史与面板需要交互终端。';
         if (openPanel) return '医生面板已打开。';
         openPanel = w;
@@ -90,7 +169,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (current !== w) return '监控已停止。';
       const diagnosisStatus = w.job ? '正在诊断' : w.note;
-      const summary = `医生 · ${targetName(w.target)} · ${w.phase}${mode === 'fix' ? ` · ${diagnosisStatus}` : ''}`;
+      const summary = `医生 · ${targetName(w.target)} · ${w.phase}${mode === 'fix' || mode === 'diag' ? ` · ${diagnosisStatus}` : ''}`;
       if (!caller) return summary;
       const recent = w.timeline().slice(-5).map(g => {
         const e = g.at(-1)!;
@@ -101,12 +180,36 @@ export default function (pi: ExtensionAPI) {
     } catch (e) { return signal.aborted ? '操作已取消。' : messageOf(e); }
     finally { if (selection === flow) selection = undefined; }
   }
+  pi.registerShortcut(Key.ctrlShift('s'), {
+    description: '会话医生：打开/显示/切换浮窗焦点',
+    handler: async ctx => {
+      if (!ctx.hasUI || ctx.mode !== 'tui') return;
+      if (!current) { await route(ctx, 'panel'); return; }
+      if (!panelCtrl || openPanel !== current) { openFloating(ctx, current, 'overview', true); return; }
+      if (panelCtrl.isHidden()) { panelCtrl.setHidden(false); panelCtrl.focus(); return; }
+      if (panelCtrl.isFocused()) panelCtrl.unfocus();
+      else panelCtrl.focus();
+    },
+  });
   pi.registerCommand('s-doctor', {
-    description: '在此终端观察、诊断另一个本机会话。' + usage,
+    description: '在此终端以非阻塞浮窗观察、诊断另一个本机会话。' + usage,
+    getArgumentCompletions(prefix) {
+      const trimmed = prefix.trimStart();
+      if (trimmed.includes(' ')) return null;
+      const matchesList = subcommands.filter(item => item.value.startsWith(trimmed.toLowerCase()));
+      return matchesList.length ? matchesList : null;
+    },
     handler: async (args, ctx) => {
-      const parsed = args.trim().match(/^(watch|fix|stop)(?:\s+([\s\S]*))?$/);
-      if (args.trim() && (!parsed || (parsed[1] === 'stop' && parsed[2]))) { ctx.ui.notify(usage, 'warning'); return; }
-      const mode = (parsed?.[1] ?? 'panel') as Mode, query = parsed?.[2]?.trim() ?? '';
+      const parsed = args.trim().match(/^([a-z]+)(?:\s+([\s\S]*))?$/i);
+      const rawCmd = parsed?.[1]?.toLowerCase() ?? '';
+      const resolved = aliases[rawCmd] ?? rawCmd;
+      const validModes = new Set<string>(['watch', 'fix', 'stop', 'panel', 'history', 'diag', 'repair', 'show', 'hide', 'focus', 'branch']);
+      const noArgModes = new Set<string>(['stop', 'diag', 'history', 'repair', 'show', 'hide', 'focus', 'branch']);
+      if (args.trim() && (!parsed || !validModes.has(resolved) || (noArgModes.has(resolved) && parsed[2]))) {
+        ctx.ui.notify(usage, 'warning');
+        return;
+      }
+      const mode = (args.trim() ? resolved : 'panel') as Mode, query = parsed?.[2]?.trim() ?? '';
       const result = await route(ctx, mode, query, '', !query && (mode === 'watch' || mode === 'fix'));
       if (!result.startsWith('医生 ·') && !['监控已停止。', '操作已取消。'].includes(result)) ctx.ui.notify(result, 'info');
     },
