@@ -30,8 +30,8 @@ const aliases: Record<string, Mode> = { s: 'status', rpt: 'report', d: 'diag', r
 const same = (a: Target, b: Target) => a.id === b.id && a.instance === b.instance && a.file === b.file;
 export default function (pi: ExtensionAPI) {
   const version = /^([1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(VERSION);
-  if (!version || version[0] !== VERSION || (version[1] === '1' && Number(version[2]) < 7)) {
-    throw new Error('pi-session-doctor requires Pi >=1.7.0 (stable)');
+  if (!version || version[0] !== VERSION || (version[1] === '1' && Number(version[2]) < 8)) {
+    throw new Error('pi-session-doctor requires Pi >=1.8.0 (stable)');
   }
 
   let dir: string | undefined, closeProbe: (() => void) | undefined, current: Watch | undefined;
@@ -185,7 +185,7 @@ export default function (pi: ExtensionAPI) {
           () => { if (openPanel === w && panelCtrl) { panelCtrl.setTab('diagnosis'); panelCtrl.setHidden(false); } },
         );
       } else if (ctx.mode === 'tui') {
-        const tab: PanelTab = mode === 'history' ? 'history' : 'overview';
+        const tab: PanelTab = mode === 'history' ? 'timeline' : 'overview';
         const alreadyVisible = openPanel === w && panelCtrl && !panelCtrl.isHidden();
         const shouldFocus = (mode as string) === 'focus' || (mode === 'panel' && !caller && alreadyVisible && !panelCtrl!.isFocused());
         openFloating(ctx, w, tab, Boolean(shouldFocus));
